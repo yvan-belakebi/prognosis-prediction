@@ -90,6 +90,7 @@ from multistain_model import (  # noqa: E402
     EarlyFusionMIL,
     FlexMoEFusion,
     MultiStainFusion,
+    StainGraphMIL,
     build_combos,
 )
 from MIL import cox_ph_loss  # noqa: E402
@@ -281,6 +282,7 @@ _ARCH_ARGS = (
     "task", "stains", "d_model", "stain_layers", "agg_layers", "n_heads",
     "pool_att_dim", "no_gated_pool", "share_stain_encoder", "per_slide",
     "fusion", "early_layers", "n_tokens", "n_experts", "top_k", "min_combo_count",
+    "graph_layers", "graph_edges", "no_stain_embed",
 )
 
 
@@ -321,11 +323,14 @@ class WarmupSortedBatchSampler:
 def _predict(model, batch, device, return_att=False):
     # The datasets hand X over as float16 (half the transfer); compute in float32.
     slide_mask = batch.get("slide_mask")
+    extra = {"return_att": True} if return_att else {}
+    if "coords" in batch:  # graph model only
+        extra["coords"] = batch["coords"].to(device, non_blocking=True)
     return model(
         batch["X"].to(device, non_blocking=True).float(),
         batch["stain_mask"].to(device, non_blocking=True),
         slide_mask=None if slide_mask is None else slide_mask.to(device, non_blocking=True),
-        **({"return_att": True} if return_att else {}),
+        **extra,
     )
 
 
@@ -642,7 +647,7 @@ def main():
     parser.add_argument(
         "--fusion",
         default="unicorn",
-        choices=["unicorn", "early", "flexmoe"],
+        choices=["unicorn", "early", "flexmoe", "graph"],
         help="unicorn: per-stain encoders -> one token per stain -> transformer "
              "aggregator. early: one shared projection + stain embedding for every "
              "patch, then a single attention pool over the patches of all stains "
@@ -650,7 +655,32 @@ def main():
              "flexmoe: Flex-MoE intermediate fusion (multistain_model.FlexMoEFusion): "
              "--n_tokens tokens per stain, missing stains filled from a learned bank, "
              "--agg_layers fusion layers with a sparse mixture of experts in every "
-             "other one.",
+             "other one. graph: early fusion with a graph over the patches of all "
+             "stains (multistain_model.StainGraphMIL, MUSTANG-style): spatial edges "
+             "within each slide, feature-similarity edges across stains, one shared "
+             "encoder.",
+    )
+    graph = parser.add_argument_group("Graph (--fusion graph)")
+    graph.add_argument(
+        "--coords_path",
+        default=None,
+        help="TRIDENT patches/ folder ({slide}_patches.h5): the patch coordinates "
+             "of the spatial edges. Required unless --graph_edges feature.",
+    )
+    graph.add_argument("--graph_layers", type=int, default=2, help="GCN layers.")
+    graph.add_argument(
+        "--graph_edges",
+        default="both",
+        choices=["spatial", "feature", "both"],
+        help="spatial: k nearest patches of the same slide. feature: k most similar "
+             "patches of the biopsy, any stain. both: the union.",
+    )
+    graph.add_argument("--k_spatial", type=int, default=8, help="Spatial neighbours.")
+    graph.add_argument("--k_feat", type=int, default=8, help="Feature neighbours.")
+    graph.add_argument(
+        "--no_stain_embed",
+        action="store_true",
+        help="Stain-agnostic: no stain embedding is added to the patches.",
     )
     flex = parser.add_argument_group("Flex-MoE (--fusion flexmoe)")
     flex.add_argument("--n_tokens", type=int, default=16, help="Tokens per stain.")
@@ -767,6 +797,13 @@ def main():
         parser.error("--event_sampling only applies to --task survival.")
     if args.fusion == "flexmoe" and args.per_slide:
         parser.error("--fusion flexmoe does not support --per_slide.")
+    if args.fusion == "graph":
+        if args.per_slide:
+            parser.error("--fusion graph does not support --per_slide.")
+        if args.graph_edges != "feature" and not args.coords_path:
+            parser.error("--fusion graph with spatial edges needs --coords_path.")
+    elif args.coords_path:
+        parser.error("--coords_path only applies with --fusion graph.")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -844,6 +881,7 @@ def main():
         per_slide=args.per_slide,
         max_slides=args.max_slides,
         dtype=torch.float16,
+        coords_path=args.coords_path,
     )
     # Validation keeps every stain (and the deterministic patch selection) so the
     # metric measures the model, not the draw.
@@ -857,6 +895,7 @@ def main():
             per_slide=args.per_slide,
             max_slides=args.max_slides,
             dtype=torch.float16,
+            coords_path=args.coords_path,
         )
         if val_records
         else None
@@ -960,6 +999,21 @@ def main():
             share_stain_encoder=args.share_stain_encoder,
             out_dim=1,
         ).to(device)
+    elif args.fusion == "graph":
+        model = StainGraphMIL(
+            in_dim=train_ds.feat_dim,
+            n_stains=len(vocab),
+            d_model=args.d_model,
+            graph_layers=args.graph_layers,
+            k_spatial=args.k_spatial,
+            k_feat=args.k_feat,
+            graph_edges=args.graph_edges,
+            stain_embed=not args.no_stain_embed,
+            dropout=args.dropout,
+            pool_att_dim=args.pool_att_dim,
+            gated=not args.no_gated_pool,
+            out_dim=1,
+        ).to(device)
     elif args.fusion == "early":
         model = EarlyFusionMIL(
             in_dim=train_ds.feat_dim,
@@ -1059,6 +1113,13 @@ def main():
                 "top_k": args.top_k,
                 "gate_loss_weight": args.gate_loss_weight,
                 "warm_up_epochs": args.warm_up_epochs,
+                # Graph only.
+                "coords_path": args.coords_path,
+                "graph_layers": args.graph_layers,
+                "graph_edges": args.graph_edges,
+                "k_spatial": args.k_spatial,
+                "k_feat": args.k_feat,
+                "stain_embed": not args.no_stain_embed,
                 # Inverse transform for the model output: raw = pred * std + mean.
                 # Identity (0, 1) for survival, where the Cox score has no units.
                 "label_name": args.label_name,

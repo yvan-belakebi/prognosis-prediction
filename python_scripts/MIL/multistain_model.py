@@ -37,6 +37,7 @@ discarded downstream).  Their outputs are junk and are dropped by the masked
 attention pooling that follows.
 """
 
+import warnings
 from collections import Counter
 
 import torch
@@ -44,6 +45,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from torchmil.nn import AttentionPool
+
+# StainGraphMIL's adjacency is built by coalesce(), so it is valid by
+# construction; torch still warns that it skipped the invariant checks.
+warnings.filterwarnings("ignore", message="Sparse invariant checks are implicitly disabled")
 
 # In eval mode nn.TransformerEncoderLayer takes a "fast path" kernel that, with a
 # key padding mask, materialises the full (batch, heads, L, L) attention matrix:
@@ -414,8 +419,10 @@ class EarlyFusionMIL(nn.Module):
         stain_mask: torch.Tensor,
         return_att: bool = False,
         slide_mask: torch.Tensor = None,
+        coords: torch.Tensor = None,
     ):
-        """Same contract as MultiStainFusion.forward (see there)."""
+        """Same contract as MultiStainFusion.forward (see there). ``coords``
+        (B, S, P, 2) is only used by subclasses (StainGraphMIL)."""
         per_slide = X.dim() == 5
         if per_slide:
             if slide_mask is None:
@@ -436,8 +443,7 @@ class EarlyFusionMIL(nn.Module):
         H = self.proj(X.reshape(B, S * n, X.shape[-1]))
         H = H + self.stain_emb.repeat_interleave(n, dim=0).unsqueeze(0)
         mask = patch_mask.reshape(B, S * n)
-        if self.encoder is not None:
-            H = self.encoder(H, src_key_padding_mask=~mask)
+        H = self._contextualise(H, mask, X, coords)
 
         _, logits = self.patch_pool(H, mask.float(), return_att=True)  # (B, S*n)
         a = torch.softmax(logits.masked_fill(~mask, float("-inf")), dim=1)
@@ -463,6 +469,170 @@ class EarlyFusionMIL(nn.Module):
             slide_att = torch.log(a.reshape(B, S, M, P).sum(-1).clamp_min(1e-30))
             return out, stain_att, (slide_att.masked_fill(~slide_mask, float("nan")), patch_att)
         return out, stain_att, patch_att.reshape(B, S, P)
+
+    def _contextualise(self, H, mask, X, coords):
+        """Mix information between the patches of the joint bag before pooling:
+        H (B, N, d), mask (B, N). Here the optional transformer."""
+        if self.encoder is not None:
+            H = self.encoder(H, src_key_padding_mask=~mask)
+        return H
+
+
+# ---------------------------------------------------------------------------
+# Shared graph encoder over all stains (MUSTANG-style)
+# ---------------------------------------------------------------------------
+def _knn(pos: torch.Tensor, valid: torch.Tensor, k: int, metric: str):
+    """k nearest valid neighbours of every node, per group.
+
+    pos (G, N, c), valid (G, N) -> (idx (G, N, k), ok (G, N, k)): ``ok`` is False
+    where fewer than k valid neighbours exist. Exact duplicates (distance 0, or
+    cosine similarity 1) are excluded: they are the copies that tile a bag smaller
+    than patches_per_stain, not neighbours.
+    """
+    if metric == "cosine":
+        f = F.normalize(pos.float(), dim=-1)
+        d = 1.0 - f @ f.transpose(1, 2)
+    else:
+        d = torch.cdist(pos.float(), pos.float())
+    d = d.masked_fill(d < 1e-6, float("inf"))          # self and tiled copies
+    d = d.masked_fill(~valid[:, None, :], float("inf"))
+    k = min(k, d.shape[-1])
+    dist, idx = d.topk(k, dim=-1, largest=False)
+    return idx, torch.isfinite(dist) & valid[:, :, None]
+
+
+def _norm_adj(src: torch.Tensor, dst: torch.Tensor, n: int) -> torch.Tensor:
+    """Sparse D^-1/2 (A + I) D^-1/2 on n nodes, A the symmetrised edge set."""
+    loops = torch.arange(n, device=src.device)
+    i = torch.cat([src, dst, loops])
+    j = torch.cat([dst, src, loops])
+    A = torch.sparse_coo_tensor(
+        torch.stack([i, j]), torch.ones(i.numel(), device=src.device), (n, n),
+        check_invariants=False,
+    ).coalesce()
+    ij = A.indices()
+    deg = torch.zeros(n, device=src.device).index_add_(
+        0, ij[0], torch.ones(ij.shape[1], device=src.device)
+    )
+    w = deg[ij[0]].rsqrt() * deg[ij[1]].rsqrt()          # duplicate edges count once
+    return torch.sparse_coo_tensor(ij, w, (n, n), check_invariants=False).coalesce()
+
+
+class _GraphLayer(nn.Module):
+    """Residual pre-norm GCN layer: h + Dropout(GELU(W (A_hat LN(h))))."""
+
+    def __init__(self, d_model: int, dropout: float) -> None:
+        super().__init__()
+        self.norm = nn.LayerNorm(d_model)
+        self.lin = nn.Linear(d_model, d_model)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, h: torch.Tensor, A: torch.Tensor) -> torch.Tensor:
+        return h + self.drop(F.gelu(self.lin(torch.sparse.mm(A, self.norm(h)))))
+
+
+class StainGraphMIL(EarlyFusionMIL):
+    """Early fusion with a graph over the patches of every stain (MUSTANG-style:
+    Gallagher-Syed et al., BMVC 2023, one stain-agnostic graph per biopsy).
+
+    The patches of all stains of a biopsy form one graph, encoded by one set of
+    weights shared by every stain, then attention-pooled as in EarlyFusionMIL
+    (same head, ``stain_pool``, ``stain_att`` and per-stain decomposition). Edges:
+
+      spatial  each patch to its ``k_spatial`` nearest patches of the same slide
+               (k nearest rather than a distance threshold: the bag is a random
+               subset of the slide, so its patches are rarely adjacent). The
+               slides of a stain are placed far apart in ``coords``
+               (multistain_data._SLIDE_GAP), so they are never linked.
+      feature  each patch to its ``k_feat`` most similar patches (cosine, on the
+               foundation-model features) of the biopsy, any stain: the stains
+               are on different, unregistered sections, so similarity is the only
+               way to match tissue across them. This is where stains exchange
+               information.
+
+    The graph depends on the input only, so it is built without gradients, on the
+    device, at every forward pass. ``graph_edges`` picks "spatial", "feature" or
+    "both"; ``stain_embed=False`` drops the stain embedding (stain-agnostic).
+
+    Pooled input only (B, S, P, D) with ``coords`` (B, S, P, 2); no per-slide mode.
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        n_stains: int,
+        d_model: int = 256,
+        graph_layers: int = 2,
+        k_spatial: int = 8,
+        k_feat: int = 8,
+        graph_edges: str = "both",
+        stain_embed: bool = True,
+        dropout: float = 0.1,
+        pool_att_dim: int = 128,
+        gated: bool = True,
+        out_dim: int = 1,
+    ) -> None:
+        super().__init__(in_dim, n_stains, d_model=d_model, n_layers=0, dropout=dropout,
+                         pool_att_dim=pool_att_dim, gated=gated, out_dim=out_dim)
+        if graph_edges not in ("spatial", "feature", "both"):
+            raise ValueError(f"graph_edges must be spatial, feature or both, got {graph_edges}")
+        self.k_spatial, self.k_feat, self.graph_edges = k_spatial, k_feat, graph_edges
+        if not stain_embed:
+            self.stain_emb.data.zero_()
+            self.stain_emb.requires_grad_(False)
+        self.layers = nn.ModuleList(_GraphLayer(d_model, dropout) for _ in range(graph_layers))
+
+    @torch.no_grad()
+    def build_graph(self, X, coords, valid):
+        """Sparse normalised adjacency over the B * S * P patches.
+
+        X (B, S, P, D), coords (B, S, P, 2), valid (B, S, P)."""
+        B, S, P, _ = X.shape
+        node = torch.arange(B * S * P, device=X.device)
+        src, dst = [], []
+
+        def add(groups, idx, ok):  # groups (G, N): the global node ids of each group
+            G, N, k = idx.shape
+            nb = torch.gather(groups, 1, idx.reshape(G, N * k)).reshape(G, N, k)
+            src.append(groups[:, :, None].expand(G, N, k)[ok])
+            dst.append(nb[ok])
+
+        if self.graph_edges in ("spatial", "both"):
+            if coords is None:
+                raise ValueError("Spatial graph edges need coords (--coords_path).")
+            bags = valid.reshape(B * S, P)
+            g = bags.any(1).nonzero().squeeze(1)  # present (biopsy, stain) bags only
+            groups = node.reshape(B * S, P)[g]
+            pos = coords.reshape(B * S, P, -1)[g]
+            for c in range(0, len(g), 64):  # chunks bound the (64, P, P) distances
+                sl = slice(c, c + 64)
+                idx, ok = _knn(pos[sl], bags[g[sl]], self.k_spatial, "euclidean")
+                add(groups[sl], idx, ok)
+        if self.graph_edges in ("feature", "both"):
+            for b in range(B):  # one biopsy at a time, its present patches only
+                v = valid[b].reshape(-1).nonzero().squeeze(1)
+                if v.numel() < 2:
+                    continue
+                idx, ok = _knn(X[b].reshape(S * P, -1)[v][None],
+                               torch.ones(1, v.numel(), dtype=torch.bool, device=X.device),
+                               self.k_feat, "cosine")
+                add((b * S * P + v)[None], idx, ok)
+        if not src:
+            src = dst = [node[:0]]
+        return _norm_adj(torch.cat(src), torch.cat(dst), B * S * P)
+
+    def forward(self, X, stain_mask, return_att=False, slide_mask=None, coords=None):
+        if X.dim() == 5:
+            raise ValueError("StainGraphMIL takes pooled input (B, S, P, D), not per-slide.")
+        return super().forward(X, stain_mask, return_att=return_att, coords=coords)
+
+    def _contextualise(self, H, mask, X, coords):
+        B, S, P, _ = X.shape
+        A = self.build_graph(X, coords, mask.reshape(B, S, P))
+        h = H.reshape(B * S * P, -1)
+        for layer in self.layers:
+            h = layer(h, A)
+        return h.reshape(B, S * P, -1)
 
 
 # ---------------------------------------------------------------------------

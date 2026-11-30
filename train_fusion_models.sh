@@ -19,6 +19,10 @@
 #   early_tf           early, with one transformer layer over the joint bag first
 #   flexmoe            Flex-MoE: 16 tokens per stain, missing stains from a learned
 #                      bank, sparse mixture of experts specialised per stain combination
+#   graph              early, with 2 GCN layers over one graph per biopsy (MUSTANG-
+#                      style): spatial edges within each slide, feature-similarity
+#                      edges across stains; patch coordinates from COORDS
+#   graph_spatial      graph, spatial edges only (stains meet only in the pool)
 #
 # Each run is named <variant>_s<seed> and filed under its foundation model:
 #   checkpoints_<FM>/<variant>_s<seed>/            checkpoints + multistain_config.json
@@ -83,6 +87,11 @@ declare -A VARIANT_ARGS=(
     # the missing-stain bank and the combination experts already handle missing
     # stains, and dropout would take biopsies away from the full-panel expert.
     [flexmoe]="--fusion flexmoe --agg_layers 1 --stain_dropout 0"
+    # Shared graph encoder: same data, dropout and patch count as the others, so
+    # it differs from early only by the graph layers. COORDS (stain_config.sh)
+    # holds TRIDENT's {slide}_patches.h5 files.
+    [graph]="--fusion graph --graph_edges both --coords_path $COORDS"
+    [graph_spatial]="--fusion graph --graph_edges spatial --coords_path $COORDS"
 )
 # Shared by every variant, so they differ only in the fusion architecture.
 COMMON_ARGS=(--task survival --patches_per_stain 256 --stain_dropout 0.2
@@ -95,7 +104,8 @@ run_variant() {
     local FM=$1 name=$2 seed=$3 gpu=$CUDA_VISIBLE_DEVICES
     local run="${name}_s${seed}"
     local ckpt_dir="checkpoints_$FM/$run"
-    # The fusion models need no patch coordinates, so COORDS is not passed.
+    # Only the graph variants need patch coordinates: they pass COORDS in their
+    # VARIANT_ARGS, and analyze_stain_weights.py reads it from the run's config.
     local DATA_ARGS=(--features_path "${FEAT[$FM]}" --file_ext "$FILE_EXT"
                      --labels_path "$LABELS" --labels_csv "$LABELS_CSV")
     local best="$ckpt_dir/multistain_survival_best.pth"

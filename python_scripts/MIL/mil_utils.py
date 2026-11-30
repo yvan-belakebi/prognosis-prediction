@@ -612,7 +612,9 @@ def load_last_checkpoint(path, model, optimizer, args, device, parser, arch_args
     """
     state = torch.load(path, map_location=device, weights_only=False)
     saved = state["args"]
-    changed = [k for k in arch_args if saved.get(k) != getattr(args, k)]
+    # Arguments added after the checkpoint was written are not in it: that run
+    # used their defaults, so only recorded ones are compared.
+    changed = [k for k in arch_args if k in saved and saved[k] != getattr(args, k)]
     if changed:
         parser.error(
             "--resume: the checkpoint was trained with a different architecture ("

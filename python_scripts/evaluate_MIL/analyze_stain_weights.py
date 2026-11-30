@@ -96,7 +96,9 @@ from multistain_data import (  # noqa: E402
     index_biopsies,
     split_records,
 )
-from multistain_model import EarlyFusionMIL, FlexMoEFusion, MultiStainFusion  # noqa: E402
+from multistain_model import (  # noqa: E402
+    EarlyFusionMIL, FlexMoEFusion, MultiStainFusion, StainGraphMIL,
+)
 from evaluate_survival import concordance_index  # noqa: E402
 
 
@@ -189,6 +191,21 @@ def build_model_from_config(cfg: dict):
             share_stain_encoder=cfg["share_stain_encoder"],
             out_dim=1,
         )
+    if cfg.get("fusion") == "graph":
+        return StainGraphMIL(
+            in_dim=cfg["feat_dim"],
+            n_stains=len(cfg["stain_names"]),
+            d_model=cfg["d_model"],
+            graph_layers=cfg["graph_layers"],
+            k_spatial=cfg["k_spatial"],
+            k_feat=cfg["k_feat"],
+            graph_edges=cfg["graph_edges"],
+            stain_embed=cfg["stain_embed"],
+            dropout=cfg["dropout"],
+            pool_att_dim=cfg["pool_att_dim"],
+            gated=cfg["gated"],
+            out_dim=1,
+        )
     # "fusion" is absent in configs written before early fusion existed.
     if cfg.get("fusion", "unicorn") == "early":
         return EarlyFusionMIL(
@@ -271,6 +288,14 @@ def _slide_mask(batch, device):
     return None if m is None else m.to(device)
 
 
+def _inputs(batch, device):
+    """The optional model inputs of a batch: slide mask, and coords (graph model)."""
+    extra = {"slide_mask": _slide_mask(batch, device)}
+    if "coords" in batch:
+        extra["coords"] = batch["coords"].to(device)
+    return extra
+
+
 @torch.no_grad()
 def collect(model, loader, device, check_tol=1e-4, keep_embeddings=False):
     """Run the model and return predictions, contributions, attention and masks,
@@ -288,9 +313,7 @@ def collect(model, loader, device, check_tol=1e-4, keep_embeddings=False):
         for batch in loader:
             X = batch["X"].to(device)
             mask = batch["stain_mask"].to(device)
-            pred, stain_att, _ = model(
-                X, mask, return_att=True, slide_mask=_slide_mask(batch, device)
-            )
+            pred, stain_att, _ = model(X, mask, return_att=True, **_inputs(batch, device))
 
             a = torch.softmax(stain_att.masked_fill(~mask, -torch.inf), dim=1)
             if hasattr(model, "decompose"):
@@ -354,7 +377,7 @@ def predict_with_mask(model, loader, device, drop_stain=None):
             mask = mask.clone()
             mask[can_drop, drop_stain] = False
             keep = can_drop
-        preds.append(model(X, mask, slide_mask=_slide_mask(batch, device)).cpu())
+        preds.append(model(X, mask, **_inputs(batch, device)).cpu())
         usable.append(keep.cpu())
     return torch.cat(preds).numpy(), torch.cat(usable).numpy()
 
@@ -721,6 +744,11 @@ def main():
         help="Override the training value. Raising it gives the encoders more "
              "context than they saw in training, which shifts the scores.",
     )
+    parser.add_argument(
+        "--coords_path",
+        default=None,
+        help="Graph models: TRIDENT patches/ folder (default: the training run's).",
+    )
     parser.add_argument("--output_dir", default="results/stain_analysis")
     parser.add_argument("--batch_size", type=int, default=8)
     parser.add_argument("--num_workers", type=int, default=4)
@@ -791,6 +819,8 @@ def main():
         feat_dim=cfg["feat_dim"],
         per_slide=cfg.get("per_slide", False),
         max_slides=cfg.get("max_slides", 4),
+        coords_path=(args.coords_path or cfg.get("coords_path"))
+        if cfg.get("fusion") == "graph" else None,
     )
     loader = DataLoader(
         ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers

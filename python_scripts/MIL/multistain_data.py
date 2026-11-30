@@ -35,6 +35,7 @@ Returned sample (all tensors, so torch's default collate stacks them):
     X          (n_stains, patches_per_stain, D)  float32, zeros where the stain is absent
     stain_mask (n_stains,)                       bool, True where the stain is present
     Y          (n_label,)                        float32, [time, event] or [target]
+    coords     (n_stains, patches_per_stain, 2)  float32, only with ``coords_path``
 """
 
 import mmap
@@ -49,6 +50,7 @@ from mil_utils import (  # noqa: F401
     StainVocabulary,
     bag_group,
     canon_stain,
+    coords_file,
     discover_bags,
     drop_empty_bags,
 )
@@ -287,20 +289,66 @@ def _prefetch_plans(plans) -> None:
             _prefetch_rows(p, uniq)
 
 
-def _load_stain_bag(plan, n_patches: int, random: bool):
-    """Read the rows of a ``_plan_stain_bag`` plan; see ``_read_stain_bag``."""
+# Gap between the slides of one stain bag in the returned coordinates: the
+# slides are placed side by side along x, this far apart, so no spatial edge of
+# the graph model (StainGraphMIL) ever links two slides.
+_SLIDE_GAP = 1e6
+
+
+def _read_coords(coords_path, feat_path, rows: np.ndarray) -> np.ndarray:
+    """Coordinates of the given (sorted, unique) rows of a feature file, in patch
+    units when TRIDENT recorded the patch step (as in mil_utils.BagDataset).
+
+    Read from ``coords_path``: TRIDENT's {slide}_patches.h5 (or {slide}.h5), whose
+    rows match the feature rows one to one (see check_npy_features.py).
+    """
+    name = os.path.splitext(os.path.basename(feat_path))[0]
+    path = coords_file(coords_path, name, ".h5")
+    with h5py.File(path, "r") as f:
+        ds = f["coords"]
+        n_feat = _bag_shape(feat_path)[0]
+        if ds.shape[0] != n_feat:
+            raise ValueError(
+                f"{name}: {ds.shape[0]} coordinates in {path} but {n_feat} feature rows."
+            )
+        c = np.asarray(ds[rows], dtype=np.float32)
+        step = ds.attrs.get("patch_size_level0")
+    return c / float(step) if step else c
+
+
+def _load_stain_bag(plan, n_patches: int, random: bool, coords_path=None):
+    """Read the rows of a ``_plan_stain_bag`` plan; see ``_read_stain_bag``.
+
+    With ``coords_path``, returns ``(features, coords)``: the (n_patches, 2)
+    coordinates of the same rows, the slides of the bag set ``_SLIDE_GAP`` apart.
+    """
     if not plan:
         return None
     chunks = [_read_rows(p, uniq)[inv] for p, uniq, inv in plan]
-
     x = np.concatenate(chunks).astype(np.float32, copy=False)
+    c = None
+    if coords_path is not None:
+        parts, shift = [], 0.0
+        for p, uniq, inv in plan:
+            ck = _read_coords(coords_path, p, uniq)[inv]
+            ck[:, 0] += shift - ck[:, 0].min()
+            shift = float(ck[:, 0].max()) + _SLIDE_GAP
+            parts.append(ck)
+        c = np.concatenate(parts)
+
     keep = np.isfinite(x).all(axis=1)
     if not keep.all():
         x = x[keep]
+        c = None if c is None else c[keep]
         if x.shape[0] == 0:
             return None
-        x = x[_choose_indices(x.shape[0], n_patches, random)]
-    return torch.from_numpy(np.ascontiguousarray(x))
+        sel = _choose_indices(x.shape[0], n_patches, random)
+        x = x[sel]
+        c = None if c is None else c[sel]
+    x = torch.from_numpy(np.ascontiguousarray(x))
+    if coords_path is None:
+        return x
+    return x, torch.from_numpy(np.ascontiguousarray(c, dtype=np.float32))
 
 
 # ---------------------------------------------------------------------------
@@ -330,6 +378,11 @@ class MultiStainBiopsyDataset(Dataset):
         dtype: dtype of the returned ``X``. ``torch.float16`` halves the batch the
             DataLoader workers hand over and the copy to the GPU; the consumer must
             then cast ``X`` back to float32 on the device.
+        coords_path: Folder of TRIDENT's patch files ({slide}_patches.h5). When
+            set, each sample also holds ``coords`` (n_stains, patches_per_stain, 2):
+            the patches' positions (patch units, the slides of a stain placed
+            side by side, far apart; zeros where the stain is absent), for the
+            graph model. Not supported with ``per_slide``.
     """
 
     def __init__(
@@ -343,7 +396,11 @@ class MultiStainBiopsyDataset(Dataset):
         per_slide: bool = False,
         max_slides: int = 4,
         dtype: torch.dtype = torch.float32,
+        coords_path: str = None,
     ) -> None:
+        if coords_path is not None and per_slide:
+            raise ValueError("coords_path is not supported with per_slide.")
+        self.coords_path = coords_path
         self.records = list(records)
         self.n_stains = n_stains
         self.patches_per_stain = patches_per_stain
@@ -437,6 +494,10 @@ class MultiStainBiopsyDataset(Dataset):
             self.n_stains, self.patches_per_stain, self.feat_dim, dtype=self.dtype
         )
         stain_mask = torch.zeros(self.n_stains, dtype=torch.bool)
+        coords = (
+            torch.zeros(self.n_stains, self.patches_per_stain, 2)
+            if self.coords_path is not None else None
+        )
 
         # Plan every stain's rows, queue all their reads, then read.
         jobs = [
@@ -446,9 +507,12 @@ class MultiStainBiopsyDataset(Dataset):
         ]
         _prefetch_plans(plan for _, plan in jobs)
         for stain_idx, plan in jobs:
-            bag = _load_stain_bag(plan, self.patches_per_stain, self.random_subsample)
+            bag = _load_stain_bag(plan, self.patches_per_stain, self.random_subsample,
+                                  self.coords_path)
             if bag is None:
                 continue
+            if coords is not None:
+                bag, coords[stain_idx] = bag[0], bag[1]
             X[stain_idx] = bag
             stain_mask[stain_idx] = True
 
@@ -459,8 +523,11 @@ class MultiStainBiopsyDataset(Dataset):
             print(f"[WARN] {rec['biopsy']}: no usable patches; using a zero bag.")
             stain_mask[next(iter(rec["slides"]), 0)] = True
 
-        return {
+        out = {
             "X": X,
             "stain_mask": stain_mask,
             "Y": torch.as_tensor(rec["label"], dtype=torch.float32).view(-1),
         }
+        if coords is not None:
+            out["coords"] = coords
+        return out
