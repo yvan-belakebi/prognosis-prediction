@@ -554,6 +554,14 @@ class StainGraphMIL(EarlyFusionMIL):
     device, at every forward pass. ``graph_edges`` picks "spatial", "feature" or
     "both"; ``stain_embed=False`` drops the stain embedding (stain-agnostic).
 
+    Training-time regularisation (both off by default, no effect in eval mode):
+      drop_edge     DropEdge (Rong et al., ICLR 2020): each undirected kNN edge
+                    is removed with this probability at every training step,
+                    before normalisation; self-loops are kept.
+      feat_dropout  dropout on the input foundation-model features, before the
+                    projection. The graph is still built from the intact
+                    features, so the neighbourhoods do not change.
+
     Pooled input only (B, S, P, D) with ``coords`` (B, S, P, 2); no per-slide mode.
     """
 
@@ -571,16 +579,28 @@ class StainGraphMIL(EarlyFusionMIL):
         pool_att_dim: int = 128,
         gated: bool = True,
         out_dim: int = 1,
+        drop_edge: float = 0.0,
+        feat_dropout: float = 0.0,
     ) -> None:
         super().__init__(in_dim, n_stains, d_model=d_model, n_layers=0, dropout=dropout,
                          pool_att_dim=pool_att_dim, gated=gated, out_dim=out_dim)
         if graph_edges not in ("spatial", "feature", "both"):
             raise ValueError(f"graph_edges must be spatial, feature or both, got {graph_edges}")
+        for name, p in (("drop_edge", drop_edge), ("feat_dropout", feat_dropout)):
+            if not 0.0 <= p < 1.0:
+                raise ValueError(f"{name} must be in [0, 1), got {p}")
         self.k_spatial, self.k_feat, self.graph_edges = k_spatial, k_feat, graph_edges
+        self.drop_edge = drop_edge
         if not stain_embed:
             self.stain_emb.data.zero_()
             self.stain_emb.requires_grad_(False)
         self.layers = nn.ModuleList(_GraphLayer(d_model, dropout) for _ in range(graph_layers))
+        if feat_dropout > 0:
+            # A pre-hook on the projection rather than a new layer in it: the
+            # projection's weight names (and so the checkpoints) stay the same.
+            self.proj.register_forward_pre_hook(
+                lambda mod, args: (F.dropout(args[0], feat_dropout, self.training),)
+            )
 
     @torch.no_grad()
     def build_graph(self, X, coords, valid):
@@ -619,7 +639,16 @@ class StainGraphMIL(EarlyFusionMIL):
                 add((b * S * P + v)[None], idx, ok)
         if not src:
             src = dst = [node[:0]]
-        return _norm_adj(torch.cat(src), torch.cat(dst), B * S * P)
+        src, dst = torch.cat(src), torch.cat(dst)
+        if self.training and self.drop_edge > 0:
+            # Per undirected pair: kNN edges are often mutual (i -> j and j -> i),
+            # and dropping the directions independently would keep a pair whenever
+            # either survives (only ~p^2 of the mutual pairs dropped).
+            pairs = torch.unique(torch.stack([torch.minimum(src, dst),
+                                              torch.maximum(src, dst)]), dim=1)
+            keep = torch.rand(pairs.shape[1], device=src.device) >= self.drop_edge
+            src, dst = pairs[0, keep], pairs[1, keep]
+        return _norm_adj(src, dst, B * S * P)
 
     def forward(self, X, stain_mask, return_att=False, slide_mask=None, coords=None):
         if X.dim() == 5:

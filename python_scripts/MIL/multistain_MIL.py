@@ -682,6 +682,20 @@ def main():
         action="store_true",
         help="Stain-agnostic: no stain embedding is added to the patches.",
     )
+    graph.add_argument(
+        "--drop_edge",
+        type=float,
+        default=0.0,
+        help="DropEdge: probability of removing each graph edge at every training "
+             "step (self-loops kept). 0 disables; try 0.2-0.3.",
+    )
+    graph.add_argument(
+        "--feat_dropout",
+        type=float,
+        default=0.0,
+        help="Dropout on the input foundation-model features before the projection "
+             "(the graph is built from the intact features). 0 disables; try 0.1-0.25.",
+    )
     flex = parser.add_argument_group("Flex-MoE (--fusion flexmoe)")
     flex.add_argument("--n_tokens", type=int, default=16, help="Tokens per stain.")
     flex.add_argument(
@@ -802,8 +816,9 @@ def main():
             parser.error("--fusion graph does not support --per_slide.")
         if args.graph_edges != "feature" and not args.coords_path:
             parser.error("--fusion graph with spatial edges needs --coords_path.")
-    elif args.coords_path:
-        parser.error("--coords_path only applies with --fusion graph.")
+    elif args.coords_path or args.drop_edge or args.feat_dropout:
+        parser.error("--coords_path, --drop_edge and --feat_dropout only apply with "
+                     "--fusion graph.")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -1009,6 +1024,8 @@ def main():
             k_feat=args.k_feat,
             graph_edges=args.graph_edges,
             stain_embed=not args.no_stain_embed,
+            drop_edge=args.drop_edge,
+            feat_dropout=args.feat_dropout,
             dropout=args.dropout,
             pool_att_dim=args.pool_att_dim,
             gated=not args.no_gated_pool,
@@ -1120,6 +1137,8 @@ def main():
                 "k_spatial": args.k_spatial,
                 "k_feat": args.k_feat,
                 "stain_embed": not args.no_stain_embed,
+                "drop_edge": args.drop_edge,
+                "feat_dropout": args.feat_dropout,
                 # Inverse transform for the model output: raw = pred * std + mean.
                 # Identity (0, 1) for survival, where the Cox score has no units.
                 "label_name": args.label_name,
