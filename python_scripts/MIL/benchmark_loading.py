@@ -26,6 +26,10 @@ p.add_argument("--stains", nargs="+", required=True)
 p.add_argument("--patches_per_stain", type=int, default=256)
 p.add_argument("--n", type=int, default=20)
 p.add_argument("--seed", type=int, default=0)
+p.add_argument("--loader_batches", type=int, default=0,
+               help="Instead, time this many batches through a real DataLoader.")
+p.add_argument("--num_workers", type=int, default=6)
+p.add_argument("--batch_size", type=int, default=32)
 args = p.parse_args()
 
 vocab = StainVocabulary(args.stains)
@@ -58,6 +62,32 @@ for rec in picked:
     t_coords += t3 - t2
 
 n = len(picked)
+if args.loader_batches:
+    # The whole input pipeline as the trainer runs it: workers, collation into
+    # /dev/shm, pinning. Timed per batch, separately with and without pinning.
+    import torch
+    from torch.utils.data import DataLoader
+
+    from multistain_data import MultiStainBiopsyDataset
+
+    ds = MultiStainBiopsyDataset(records, len(vocab), args.patches_per_stain,
+                                 random_subsample=True, stain_dropout=0.2,
+                                 dtype=torch.float16, coords_path=args.coords_path)
+    for pin in (False, True):
+        loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True,
+                            num_workers=args.num_workers, pin_memory=pin,
+                            persistent_workers=False)
+        it = iter(loader)
+        next(it)  # worker start-up
+        t0 = time.perf_counter()
+        for _ in range(args.loader_batches):
+            next(it)
+        dt = (time.perf_counter() - t0) / args.loader_batches
+        print(f"DataLoader, {args.num_workers} workers, pin_memory={pin}: "
+              f"{dt:.2f} s / batch of {args.batch_size}")
+        del it, loader
+    raise SystemExit
+
 print(f"{n} biopsies, {args.features_path}")
 print(f"  plan + prefetch : {t_plan / n:6.3f} s / biopsy")
 print(f"  feature rows    : {t_feat / n:6.3f} s / biopsy")
