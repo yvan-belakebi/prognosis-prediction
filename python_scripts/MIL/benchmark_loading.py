@@ -73,6 +73,12 @@ if args.loader_batches:
     ds = MultiStainBiopsyDataset(records, len(vocab), args.patches_per_stain,
                                  random_subsample=True, stain_dropout=0.2,
                                  dtype=torch.float16, coords_path=args.coords_path)
+    # Each worker queues 2 batches while the first one is awaited, so fewer
+    # batches than that only time the queue being emptied, not the loading.
+    queued = 2 * max(args.num_workers, 1)
+    if args.loader_batches <= 2 * queued:
+        print(f"[WARN] --loader_batches {args.loader_batches} is close to the "
+              f"{queued} batches queued at start-up: use at least {3 * queued}.")
     for pin in (False, True):
         loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True,
                             num_workers=args.num_workers, pin_memory=pin,
