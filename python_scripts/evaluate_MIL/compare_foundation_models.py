@@ -30,7 +30,7 @@ Run pairs come in four kinds:
                       with its chance value pa*pb / (pa + pb - pa*pb) (~0.1 at C~0.82).
                       Kappa corrects for chance, not for the pairs hard for every
                       model (shared difficulty), so it has two references: two seeds
-                      of one FM (ceiling) and a clinical Cox model on diagnosis + eGFR
+                      of one FM (ceiling) and a clinical Cox model on diagnosis + clinical
                       (floor: a good predictor built on other information). The
                       cross-FM kappa is placed between them, 0 = clinical, 1 = seed.
                       Also kappa by time between the two outcomes (close outcomes
@@ -41,7 +41,7 @@ Run pairs come in four kinds:
                       from variance reduction alone. (Over the members' *mean*, an
                       ensemble with a weaker model always looks like a gain.) Incremental Cox (fitted on
                       --fit_split): likelihood-ratio test of FM B's risk given FM
-                      A's, and the reverse, without and with diagnosis + eGFR.
+                      A's, and the reverse, without and with diagnosis + clinical.
   4. Per biopsy       Share of each biopsy's pairs ranked wrongly, per FM; the
                       biopsies one FM gets wrong and the other right
                       (case_review_*.csv). Kaplan-Meier curves of the groups the
@@ -294,6 +294,13 @@ def main():
     p.add_argument("--diagnosis_col", default="Diagnosis")
     p.add_argument("--egfr_col", default="eGFR")
     p.add_argument("--event_type_col", default="Event")
+    # Read by analyze_model_signal.load_clinical, which this script reuses.
+    p.add_argument("--age_col", default="Age")
+    p.add_argument("--sex_col", default="Sex", help="Coded 1 = male, 2 = female.")
+    p.add_argument("--bmi_col", default="BMI")
+    p.add_argument("--proteinuria_col", default="Proteinuria_g_d")
+    p.add_argument("--bmi_range", type=float, nargs=2, default=(10.0, 80.0),
+                   help="Plausible BMI range; values outside are treated as missing.")
     p.add_argument("--max_egfr", type=float, default=200.0)
     p.add_argument("--min_group", type=int, default=30,
                    help="Smallest diagnosis group given its own Cox category.")
@@ -346,7 +353,7 @@ def main():
 
     pct = risk.apply(rankdata) / n  # percentile rank on the eval split, per run
 
-    # Reference: a clinical Cox model (diagnosis + eGFR) fitted on the fit split. Two
+    # Reference: a clinical Cox model (diagnosis + clinical) fitted on the fit split. Two
     # good predictors built on different information still share the pairs that are
     # hard for any model, so a run's kappa with it is the floor of "shared difficulty",
     # as the seed pairs are the ceiling.
@@ -452,7 +459,7 @@ def main():
         for (g, v), r in sumd.loc["c_index_diff"].iterrows():
             print(f"  {v}: {g} = {r.estimate:+.4f} [{r.ci_low:+.4f}, {r.ci_high:+.4f}]")
     r = sumd.loc[("c_index", REF, "-")]
-    print(f"  reference: clinical Cox (diagnosis + eGFR, fitted on {args.fit_split}) "
+    print(f"  reference: clinical Cox (diagnosis + clinical, fitted on {args.fit_split}) "
           f"C={r.estimate:.4f} [{r.ci_low:.4f}, {r.ci_high:.4f}]")
 
     # --- 2. Error overlap ----------------------------------------------------------------

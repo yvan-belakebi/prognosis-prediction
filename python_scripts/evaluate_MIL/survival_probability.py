@@ -275,6 +275,13 @@ def main():
     p.add_argument("--diagnosis_col", default="Diagnosis")
     p.add_argument("--egfr_col", default="eGFR")
     p.add_argument("--event_type_col", default="Event")
+    # Read by analyze_model_signal.load_clinical, which this script reuses.
+    p.add_argument("--age_col", default="Age")
+    p.add_argument("--sex_col", default="Sex", help="Coded 1 = male, 2 = female.")
+    p.add_argument("--bmi_col", default="BMI")
+    p.add_argument("--proteinuria_col", default="Proteinuria_g_d")
+    p.add_argument("--bmi_range", type=float, nargs=2, default=(10.0, 80.0),
+                   help="Plausible BMI range; values outside are treated as missing.")
     p.add_argument("--max_egfr", type=float, default=200.0)
     p.add_argument("--kidney_events", nargs="+", default=["Dialyse", "CKD5", "NyreTx"])
     p.add_argument("--min_group", type=int, default=30)
