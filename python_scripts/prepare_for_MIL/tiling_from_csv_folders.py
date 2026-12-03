@@ -41,7 +41,7 @@ first, so TRIDENT skips the slides it has already segmented instead of
 re-segmenting them and overwriting their masks.
 
 <csv_dir> is a folder of subfolders, each holding slide-list CSVs. The only
-column required is `wsi_anon_name` (see file_for_hrafn.csv); any other columns
+column required is `wsi_anon_name` or `ANON_name` (see file_for_hrafn.csv); any other columns
 are ignored, so CSVs from different sources need not agree beyond that one
 header. Every CSV found below <csv_dir> is read, and each slide is looked up in
 the registry under {root}/{collection}/{year}_anon/{wsi_anon_name}{.svs,.ndpi},
@@ -89,6 +89,8 @@ from trident_io import coords_dir_name
 REGISTRY_ROOT = "/forskning/hbe/2023-517496/RegistryWSIs"
 COLLECTIONS = ("The Norwegian Kidney Biopsy Registry", "Kidney biopsies")
 EXTENSIONS = (".svs", ".ndpi")
+# Headers the slide name may sit under; the first one present in a row wins.
+NAME_COLUMNS = ("wsi_anon_name", "ANON_name")
 # Keep a patch only if at least this much of it sits under the segmentation
 # mask. TRIDENT compares inclusively (>=), so 0.7 keeps a patch at exactly 70%.
 MIN_TISSUE_PROPORTION = 0.7
@@ -123,7 +125,9 @@ def slide_candidates(csv_path, collections=COLLECTIONS, extensions=EXTENSIONS):
     slides = []
     with open(csv_path, newline="", encoding="utf-8-sig") as f:
         for row in csv.DictReader(f):
-            name = (row.get("wsi_anon_name") or "").strip()
+            name = next(
+                (row[col].strip() for col in NAME_COLUMNS if row.get(col)), ""
+            )
             if not name:
                 continue
             year = year_dir(name)
@@ -367,6 +371,12 @@ def resolve_all(csv_paths, csv_dir, job_dir, root, flat=False):
                 else "in no collection, under any extension"
             )
             print(f"  missing: {slide} ({reason})")
+        if not found and not missing:
+            print(
+                f"  no slide names read -- does it have a "
+                f"{' or '.join(NAME_COLUMNS)} column, comma-separated? Skipping"
+            )
+            continue
         if not found:
             print("  no slides on disk, skipping")
             continue
@@ -839,7 +849,8 @@ def main():
     total_found = sum(len(found) for _, _, found in results)
     if not total_found:
         parser.error(
-            f"no slides resolved under {args.root} -- is the registry mounted?"
+            f"no slides resolved under {args.root} -- see the per-CSV report "
+            f"above (no slide names read, or the registry not mounted?)"
         )
 
     tiling_kwargs = dict(
