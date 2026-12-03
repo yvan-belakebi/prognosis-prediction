@@ -29,10 +29,12 @@ Run pairs come in four kinds:
                       kind, and kappa(seed) - kappa(fm) with a CI. Jaccard is shown
                       with its chance value pa*pb / (pa + pb - pa*pb) (~0.1 at C~0.82).
                       Kappa corrects for chance, not for the pairs hard for every
-                      model (shared difficulty), so it has two references: two seeds
-                      of one FM (ceiling) and a clinical Cox model on diagnosis + clinical
-                      (floor: a good predictor built on other information). The
-                      cross-FM kappa is placed between them, 0 = clinical, 1 = seed.
+                      model (shared difficulty), so it has references: two seeds
+                      of one FM (ceiling) and two Cox models built on other
+                      information (floors): "clinical" (age, sex, BMI, log
+                      proteinuria, eGFR), then "clinical+dx" (the same + diagnosis).
+                      The cross-FM kappa is placed between each floor and the
+                      ceiling, 0 = that clinical model, 1 = seed.
                       Also kappa by time between the two outcomes (close outcomes
                       are hard for every model, which inflates overlap).
   3. Complementarity  Spearman correlation of risks. Ensemble gain of two runs
@@ -41,7 +43,8 @@ Run pairs come in four kinds:
                       from variance reduction alone. (Over the members' *mean*, an
                       ensemble with a weaker model always looks like a gain.) Incremental Cox (fitted on
                       --fit_split): likelihood-ratio test of FM B's risk given FM
-                      A's, and the reverse, without and with diagnosis + clinical.
+                      A's, and the reverse: unadjusted, adjusted for the clinical
+                      factors, then for clinical factors + diagnosis.
   4. Per biopsy       Share of each biopsy's pairs ranked wrongly, per FM; the
                       biopsies one FM gets wrong and the other right
                       (case_review_*.csv). Kaplan-Meier curves of the groups the
@@ -55,7 +58,7 @@ rank) when there are several.
 Outputs (in --output_dir):
     runs.csv                   C-index per run
     summary.csv                every quantity above with bootstrap 95% CI
-    pairwise_overlap.csv       per pair of runs, and per run with the clinical
+    pairwise_overlap.csv       per pair of runs, and per run with each clinical
                                reference: kind, kappa, Jaccard (+ chance), ..., Spearman
     kappa_by_gap.csv           mean kappa per kind and time-gap bin
     ensembles.csv              per two-run ensemble: C-index and gain
@@ -100,7 +103,8 @@ _script_dir = os.path.dirname(os.path.abspath(__file__))
 if _script_dir not in sys.path:
     sys.path.insert(0, _script_dir)
 from analyze_model_signal import (  # noqa: E402
-    YEAR, ClinicalDesign, common_table, comparable_pairs, cox_loglik, load_clinical,
+    CLINICAL, YEAR, ClinicalDesign, common_table, comparable_pairs, cox_loglik,
+    load_clinical,
 )
 from fuse_late import fit_cox  # noqa: E402
 
@@ -109,8 +113,12 @@ KINDS = ["seed", "fm", "architecture", "fm+architecture"]
 KIND_LABEL = {"seed": "same FM, other seed", "fm": "other FM",
               "architecture": "same FM, other variant",
               "fm+architecture": "other FM, other variant",
-              "clinical": "clinical Cox (reference)"}
-REF = "clinical"  # name of the reference model in the tables
+              "clinical": "clinical Cox",
+              "clinical+dx": "clinical + diagnosis Cox"}
+# Reference Cox models built on other information than the images, in the order
+# they are reported: the clinical factors (age, sex, BMI, log proteinuria, eGFR),
+# then the same + diagnosis. Name -> ClinicalDesign parts.
+REFS = {"clinical": CLINICAL, "clinical+dx": ("diagnosis",) + CLINICAL}
 OVERLAP_STATS = ("kappa", "jaccard", "jaccard_chance", "overlap_coef", "both_wrong",
                  "one_wrong", "both_right")
 GAP_BINS = [0, 0.5, 1, 2, 5, np.inf]
@@ -353,15 +361,17 @@ def main():
 
     pct = risk.apply(rankdata) / n  # percentile rank on the eval split, per run
 
-    # Reference: a clinical Cox model (diagnosis + clinical) fitted on the fit split. Two
-    # good predictors built on different information still share the pairs that are
-    # hard for any model, so a run's kappa with it is the floor of "shared difficulty",
-    # as the seed pairs are the ceiling.
+    # References: Cox models on the clinical factors, then clinical + diagnosis,
+    # fitted on the fit split. Two good predictors built on different information
+    # still share the pairs that are hard for any model, so a run's kappa with them
+    # is the floor of "shared difficulty", as the seed pairs are the ceiling.
     design = ClinicalDesign(clin_f, args.min_group)
-    Xc_f, Xc_e = design(clin_f).to_numpy(), design(clin).to_numpy()
     tf, ef = lab_f["time"].to_numpy(float), lab_f["event"].to_numpy(int)
-    ref_risk = Xc_e @ fit_cox(Xc_f, tf, ef, args.ridge)
-    ref_pct = rankdata(ref_risk) / n
+    Xc = {r: (design(clin_f, parts).to_numpy(), design(clin, parts).to_numpy())
+          for r, parts in REFS.items()}
+    ref_risk = {r: xe @ fit_cox(xf, tf, ef, args.ridge) for r, (xf, xe) in Xc.items()}
+    ref_pct = {r: rankdata(v) / n for r, v in ref_risk.items()}
+    R = len(REFS)
 
     # Seed-averaged percentile rank per FM x variant.
     fm_var = {(f, v): list(g.index) for (f, v), g in meta.groupby(["fm", "variant"])}
@@ -372,25 +382,27 @@ def main():
     ens = [(i, j, kind, var) for i, j, kind, var in run_pairs if kind in ("seed", "fm")]
     ens_names = [f"{names[i]} + {names[j]}" for i, j, _, _ in ens]
 
-    # Columns: the K runs, the reference (column K), then the ensembles.
+    # Columns: the K runs, the R references (columns K..K+R-1), then the ensembles.
     S = np.column_stack(
         [pair_scores(risk[m].to_numpy(), pi, pj) for m in names]
-        + [pair_scores(ref_risk, pi, pj)]
+        + [pair_scores(ref_risk[r], pi, pj) for r in REFS]
         + [pair_scores((pct.iloc[:, i] + pct.iloc[:, j]).to_numpy(), pi, pj)
            for i, j, _, _ in ens]
     )
-    Wr = (S[:, :K + 1] == 0).astype(np.float32)  # wrong = strictly misranked
+    Wr = (S[:, :K + R] == 0).astype(np.float32)  # wrong = strictly misranked
 
     groups_kind = {}
     for i, j, kind, var in run_pairs:
         groups_kind.setdefault((kind, var), []).append((i, j))
     groups_ens = {}
-    for col, (i, j, kind, var) in enumerate(ens, start=K + 1):
+    for col, (i, j, kind, var) in enumerate(ens, start=K + R):
         groups_ens.setdefault((kind, var), []).append((col, i, j))
     run_idx = {k: [names.index(m) for m in idx] for k, idx in fm_var.items()}
-    # Each run with the reference, per variant.
-    for v in variants:
-        groups_kind[(REF, v)] = [(i, K) for i in range(K) if meta.variant.iloc[i] == v]
+    # Each run with each reference, per variant.
+    for r_i, r in enumerate(REFS):
+        for v in variants:
+            groups_kind[(r, v)] = [(i, K + r_i) for i in range(K)
+                                   if meta.variant.iloc[i] == v]
 
     def quantities(c, ag):
         q = {}
@@ -401,7 +413,8 @@ def main():
                 if (fa, v) in run_idx and (fb, v) in run_idx:
                     q[("c_index_diff", f"{fa} - {fb}", v)] = (
                         c[run_idx[(fa, v)]].mean() - c[run_idx[(fb, v)]].mean())
-        q[("c_index", REF, "-")] = c[K]
+        for r_i, r in enumerate(REFS):
+            q[("c_index", r, "-")] = c[K + r_i]
         for (kind, v), prs in groups_kind.items():
             ii, jj = np.array(prs).T
             for stat in OVERLAP_STATS:
@@ -412,11 +425,13 @@ def main():
         for v in variants + ["across variants"]:
             if ("kappa", "seed", v) in q and ("kappa", "fm", v) in q:
                 q[("kappa_diff", "seed - fm", v)] = q[("kappa", "seed", v)] - q[("kappa", "fm", v)]
-                if (("kappa", REF, v)) in q:
-                    # 0: the FMs agree no more than a run and the clinical model
+                for r in REFS:
+                    if ("kappa", r, v) not in q:
+                        continue
+                    # 0: the FMs agree no more than a run and this clinical model
                     # (shared difficulty only); 1: as much as two seeds of one FM.
-                    floor, ceil = q[("kappa", REF, v)], q[("kappa", "seed", v)]
-                    q[("kappa_position", "fm", v)] = (
+                    floor, ceil = q[("kappa", r, v)], q[("kappa", "seed", v)]
+                    q[("kappa_position", f"fm ({r} floor)", v)] = (
                         (q[("kappa", "fm", v)] - floor) / (ceil - floor)
                         if ceil != floor else np.nan)
             if ("ensemble_gain", "seed", v) in q and ("ensemble_gain", "fm", v) in q:
@@ -458,16 +473,22 @@ def main():
     if "c_index_diff" in sumd.index.get_level_values(0):
         for (g, v), r in sumd.loc["c_index_diff"].iterrows():
             print(f"  {v}: {g} = {r.estimate:+.4f} [{r.ci_low:+.4f}, {r.ci_high:+.4f}]")
-    r = sumd.loc[("c_index", REF, "-")]
-    print(f"  reference: clinical Cox (diagnosis + clinical, fitted on {args.fit_split}) "
-          f"C={r.estimate:.4f} [{r.ci_low:.4f}, {r.ci_high:.4f}]")
+    for ref, what in (("clinical", "age, sex, BMI, log proteinuria, eGFR"),
+                      ("clinical+dx", "the same + diagnosis")):
+        r = sumd.loc[("c_index", ref, "-")]
+        print(f"  reference {ref:12s} ({what}; fitted on {args.fit_split}) "
+              f"C={r.estimate:.4f} [{r.ci_low:.4f}, {r.ci_high:.4f}]")
 
     # --- 2. Error overlap ----------------------------------------------------------------
-    spearman = pct.assign(**{REF: ref_pct}).corr(method="pearson")  # of ranks = Spearman
+    spearman = pct.assign(**ref_pct).corr(method="pearson")  # of ranks = Spearman
     spearman.to_csv(out("spearman.csv"))
     rows = []
-    for i, j, kind, var in run_pairs + [(i, K, REF, meta.variant.iloc[i]) for i in range(K)]:
-        rows.append(dict(run_a=names[i], run_b=names[j] if j < K else REF, kind=kind,
+    ref_names = list(REFS)
+    ref_pairs = [(i, K + r_i, r, meta.variant.iloc[i])
+                 for r_i, r in enumerate(REFS) for i in range(K)]
+    for i, j, kind, var in run_pairs + ref_pairs:
+        rows.append(dict(run_a=names[i], run_b=names[j] if j < K else ref_names[j - K],
+                         kind=kind,
                          variant=var, **{s: ag_all[s][i, j] for s in OVERLAP_STATS},
                          at_least_one_right=1 - ag_all["both_wrong"][i, j],
                          spearman=spearman.iloc[i, j]))
@@ -477,7 +498,7 @@ def main():
     print("\n2. Overlap of misranked pairs, mean per kind of run pair (95% CI). Jaccard "
           "by chance: if the two runs erred on independent pairs")
     for v in variants + ["across variants"]:
-        for kind in KINDS + [REF]:
+        for kind in KINDS + list(REFS):
             if ("kappa", kind, v) not in point:
                 continue
             k = sumd.loc[("kappa", kind, v)]
@@ -491,11 +512,12 @@ def main():
             print(f"  {v:16s} kappa(seed) - kappa(fm) = {d.estimate:+.3f} "
                   f"[{d.ci_low:+.3f}, {d.ci_high:+.3f}]  (> 0: the FMs disagree more "
                   f"than seeds do)")
-        if ("kappa_position", "fm", v) in point:
-            d = sumd.loc[("kappa_position", "fm", v)]
-            print(f"  {v:16s} kappa(fm) between clinical (0) and seed (1) = "
-                  f"{d.estimate:.2f} [{d.ci_low:.2f}, {d.ci_high:.2f}]  (0: shared "
-                  f"difficulty only, 1: as redundant as two seeds)")
+        for r in REFS:
+            if ("kappa_position", f"fm ({r} floor)", v) in point:
+                d = sumd.loc[("kappa_position", f"fm ({r} floor)", v)]
+                print(f"  {v:16s} kappa(fm) between {r} (0) and seed (1) = "
+                      f"{d.estimate:.2f} [{d.ci_low:.2f}, {d.ci_high:.2f}]  (0: shared "
+                      f"difficulty only, 1: as redundant as two seeds)")
 
     rows = []
     for lo, hi, lbl in zip(GAP_BINS[:-1], GAP_BINS[1:], GAP_LABELS):
@@ -517,7 +539,7 @@ def main():
                                 gain_over_mean=c_all[col] - (c_all[i] + c_all[j]) / 2,
                                 gain_over_best=c_all[col] - max(c_all[i], c_all[j]))
                            for col, (en, (i, j, kind, var)) in enumerate(zip(ens_names, ens),
-                                                                          start=K + 1)])
+                                                                          start=K + R)])
     ens_df.to_csv(out("ensembles.csv"), index=False)
     print("\n3. Two-run ensembles (mean percentile rank): gain over the better member")
     for v in variants:
@@ -549,9 +571,10 @@ def main():
             if (fa, v) not in fm_var or (fb, v) not in fm_var:
                 continue
             (af, ae), (bf, be) = z_avg(fa, v), z_avg(fb, v)
-            for adj in ("none", "diagnosis+eGFR"):
-                base_f = Xc_f if adj != "none" else np.empty((len(tf), 0))
-                base_e = Xc_e if adj != "none" else np.empty((n, 0))
+            # Unadjusted, then given the clinical factors, then + diagnosis.
+            for adj in ("none",) + tuple(REFS):
+                base_f, base_e = Xc[adj] if adj != "none" else (
+                    np.empty((len(tf), 0)), np.empty((n, 0)))
                 ll_a, c_a = fit(np.hstack([base_f, af]), np.hstack([base_e, ae]))
                 ll_ab, c_ab = fit(np.hstack([base_f, af, bf]), np.hstack([base_e, ae, be]))
                 lr = 2 * (ll_ab - ll_a)
@@ -609,9 +632,11 @@ def main():
 
     # --- Figures -------------------------------------------------------------------------
     plot_forest(sumd, runs_df, run_idx, fms, variants, fm_color, th, out("fig1_cindex_forest.png"))
-    plot_kappa_heatmap(ag_all["kappa"], names + [REF],
-                       [fm_color[f] for f in meta.fm] + [th["muted"]],
-                       [(f, fm_color[f]) for f in fms] + [("clinical Cox", th["muted"])],
+    plot_kappa_heatmap(ag_all["kappa"], names + list(REFS),
+                       [fm_color[f] for f in meta.fm] + [th["muted"], th["ink_secondary"]],
+                       [(f, fm_color[f]) for f in fms]
+                       + [("clinical Cox", th["muted"]),
+                          ("clinical + diagnosis Cox", th["ink_secondary"])],
                        th, out("fig2_kappa_heatmap.png"))
     plot_pair_outcomes(point, variants, th, out("fig3_pair_outcomes.png"))
     plot_kappa_by_gap(by_gap, variants, th, out("fig4_kappa_by_gap.png"))
@@ -717,7 +742,8 @@ def plot_kappa_heatmap(kappa, names, colors, legend, th, path):
 
 
 def plot_pair_outcomes(point, variants, th, path):
-    rows = [(v, kind) for v in variants + ["across variants"] for kind in KINDS + [REF]
+    rows = [(v, kind) for v in variants + ["across variants"]
+            for kind in KINDS + list(REFS)
             if ("both_wrong", kind, v) in point]
     if not rows:
         return
@@ -753,10 +779,11 @@ def plot_kappa_by_gap(by_gap, variants, th, path):
     fig, axes = plt.subplots(1, len(vs), figsize=(4.6 * len(vs), 3.8), sharey=True,
                              squeeze=False)
     fig.patch.set_facecolor(th["surface"])
-    # The two references in neutral inks (seed: ceiling, clinical: floor), told
+    # The references in neutral inks (seed: ceiling, clinical models: floors), told
     # apart by line style and label; "other FM" is the only colour.
     style = {"seed": dict(color=th["muted"], linestyle="--"),
-             REF: dict(color=th["ink_secondary"], linestyle=":"),
+             "clinical": dict(color=th["ink_secondary"], linestyle=":"),
+             "clinical+dx": dict(color=th["ink_secondary"], linestyle="-."),
              "fm": dict(color=th["series"][0], linestyle="-")}
     for ax, v in zip(axes[0], vs):
         for kind, st in style.items():
