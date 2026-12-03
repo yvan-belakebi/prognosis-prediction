@@ -58,6 +58,10 @@ survivors are written to that job dir's TRIDENT `--custom_list_of_wsis` CSV,
 whose `wsi` column holds paths relative to the registry root (passed to TRIDENT
 as `--wsi_dir`). Slides missing from disk are reported and dropped, since
 TRIDENT errors out on a list entry it cannot find.
+
+--flat_job_dir drops the per-CSV subdir and tiles straight into --job_dir. It
+is refused unless <csv_dir> holds exactly one CSV, since several CSVs sharing a
+job dir would overwrite each other's slide_list.csv.
 """
 
 import argparse
@@ -190,8 +194,13 @@ def resolve_slides(
     return found, missing
 
 
-def job_dir_for(csv_path, csv_dir, job_dir):
-    """Return the job dir for csv_path, mirroring its place in the csv_dir tree."""
+def job_dir_for(csv_path, csv_dir, job_dir, flat=False):
+    """Return the job dir for csv_path, mirroring its place in the csv_dir tree.
+
+    With `flat`, job_dir itself is used, with no per-CSV subdir.
+    """
+    if flat:
+        return job_dir
     relative = os.path.relpath(csv_path, csv_dir)
     return os.path.join(job_dir, os.path.splitext(relative)[0])
 
@@ -339,13 +348,13 @@ def drop_visualization(out_dir, coords_subdir):
 ChunkInfo = namedtuple("ChunkInfo", "csv_rel out_dir index")
 
 
-def resolve_all(csv_paths, csv_dir, job_dir, root):
+def resolve_all(csv_paths, csv_dir, job_dir, root, flat=False):
     """Resolve every CSV against the registry, print the per-CSV report, and
     return [(csv_rel, out_dir, found)] for the CSVs with slides on disk."""
     results = []
     for csv_path in csv_paths:
         found, missing = resolve_slides(csv_path, root)
-        out_dir = job_dir_for(csv_path, csv_dir, job_dir)
+        out_dir = job_dir_for(csv_path, csv_dir, job_dir, flat)
         csv_rel = os.path.relpath(csv_path, csv_dir)
         print(
             f"\n{csv_rel}: {len(found)} slides found, {len(missing)} missing "
@@ -620,6 +629,13 @@ def main():
         help="TRIDENT output root; the csv_dir " "tree is mirrored underneath it",
     )
     parser.add_argument(
+        "--flat_job_dir",
+        action="store_true",
+        help="write straight into --job_dir instead of a per-CSV subdir, e.g. "
+        "to reuse masks a plain TRIDENT run left in <job_dir>/contours_geojson. "
+        "Only allowed when csv_dir holds a single CSV.",
+    )
+    parser.add_argument(
         "--root", default=REGISTRY_ROOT, help="registry root (TRIDENT --wsi_dir)"
     )
     parser.add_argument("--mag", type=float, default=20)
@@ -811,7 +827,15 @@ def main():
     if not csv_paths:
         parser.error(f"no CSVs found under {args.csv_dir}")
 
-    results = resolve_all(csv_paths, args.csv_dir, args.job_dir, args.root)
+    if args.flat_job_dir and len(csv_paths) > 1:
+        parser.error(
+            f"--flat_job_dir needs exactly one CSV under {args.csv_dir}, found "
+            f"{len(csv_paths)}; their slide lists would overwrite each other"
+        )
+
+    results = resolve_all(
+        csv_paths, args.csv_dir, args.job_dir, args.root, args.flat_job_dir
+    )
     total_found = sum(len(found) for _, _, found in results)
     if not total_found:
         parser.error(
