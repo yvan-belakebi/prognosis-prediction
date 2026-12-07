@@ -30,4 +30,5 @@ scikit-survival==0.28.0
 # External repositories
 -e ./python_scripts/external_repositories/TRIDENT-main
 git+https://github.com/Mahmoodlab/CONCH.git
-einops einops-exts
+einops 
+einops-exts
