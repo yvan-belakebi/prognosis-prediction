@@ -214,7 +214,9 @@ def main():
     print(f"Output folder: features_{out_enc_name}/  |  device: {device}")
 
     os.makedirs(args.job_dir, exist_ok=True)
-    tmp_dir = os.path.join(args.job_dir, "_stain_group_lists")
+    # One subdir per encoder, so runs of different backbones on the same job_dir
+    # (e.g. in parallel on two GPUs) never overwrite each other's stain lists.
+    tmp_dir = os.path.join(args.job_dir, "_stain_group_lists", out_enc_name)
     os.makedirs(tmp_dir, exist_ok=True)
 
     # Index the on-disk slides so each bare '<name>.svs' can be resolved to its
