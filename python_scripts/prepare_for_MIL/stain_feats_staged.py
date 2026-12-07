@@ -259,7 +259,14 @@ def run_pipeline(units, args, coords_dir, failed_log):
         labels_csv = write_labels_csv(
             info.slides,
             info.stain,
-            os.path.join(args.job_dir, "_staged_feat_lists", f"{unit.seq:04d}.csv"),
+            # Per-backbone subdir: chunks are numbered from 0 in every run, so
+            # parallel runs of different encoders would overwrite each other's lists.
+            os.path.join(
+                args.job_dir,
+                "_staged_feat_lists",
+                f"{args.backbone}{args.enc_name_suffix}",
+                f"{unit.seq:04d}.csv",
+            ),
         )
         if args.gpu_index >= 0:
             wait_for_gpu(args.gpu_index, args.min_free_gib, args.gpu_wait)
