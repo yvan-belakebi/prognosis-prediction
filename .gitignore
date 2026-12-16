@@ -54,7 +54,7 @@ WSI/
 # Compressed
 *.tar
 # Ignore results
-results/
+*results*/
 logs*
 copy_files.sh
 graphify-out/

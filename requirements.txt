@@ -30,5 +30,6 @@ scikit-survival==0.28.0
 # External repositories
 -e ./python_scripts/external_repositories/TRIDENT-main
 git+https://github.com/Mahmoodlab/CONCH.git
+git+https://github.com/mahmoodlab/MADELEINE.git
 einops 
 einops-exts
