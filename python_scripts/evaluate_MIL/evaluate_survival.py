@@ -66,6 +66,7 @@ from mil_utils import (
     select_bags,
 )
 from late_fusion import LateFusionSurv
+from madeleine_surv import build_madeleine_surv
 
 # ---------------------------------------------------------------------------
 # Dataset loading
@@ -133,7 +134,7 @@ def aggregate_by_biopsy(risks, times, events, bag_names, table):
 
 
 def _forward(model, batch, model_type):
-    if model_type == "abmil":
+    if model_type in ("abmil", "madeleine"):
         return model(batch["X"], batch["mask"])
     # Sparse adjacency kept as is: a dense one is B x N x N (see MIL._forward).
     return model(batch["X"], batch["adj"].float(), batch["mask"])
@@ -522,7 +523,15 @@ def main():
         description="Evaluate a trained MIL survival model: KM curves, C-index."
     )
     parser.add_argument(
-        "--model_type", default="abmil", choices=["abmil", "deepgraphsurv", "patchgcn"]
+        "--model_type",
+        default="abmil",
+        choices=["abmil", "deepgraphsurv", "patchgcn", "madeleine"],
+    )
+    parser.add_argument(
+        "--madeleine_dir",
+        default="models/madeleine",
+        help="MahmoodLab/madeleine download used at training (madeleine): it gives "
+             "the encoder's architecture; the weights come from --checkpoint.",
     )
     parser.add_argument(
         "--checkpoint", required=True, help="Path to saved model weights (.pth)."
@@ -676,6 +685,10 @@ def main():
             print(f"hidden_dim from checkpoint: {args.hidden_dim}")
     if args.model_type == "abmil":
         model = abmil_module.ABMIL(att_dim=args.att_dim)
+    elif args.model_type == "madeleine":
+        if args.use_diagnosis:
+            parser.error("--use_diagnosis is not supported with --model_type madeleine.")
+        model = build_madeleine_surv(args.madeleine_dir)
     elif args.model_type == "deepgraphsurv":
         model = dgs_module.DeepGraphSurv(
             in_shape=(feat_dim,),

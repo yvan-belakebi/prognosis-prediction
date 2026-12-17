@@ -1,6 +1,6 @@
 """
-MIL.py — Train and validate ABMIL, TransMIL, DeepGraphSurv or PatchGCN for WSI
-prognosis prediction.
+MIL.py — Train and validate ABMIL, TransMIL, DeepGraphSurv, PatchGCN or a
+fine-tuned MADELEINE for WSI prognosis prediction.
 
 Data: one flat features folder (--features_path, <slide>.h5), the flat .npy labels
 from define_labels.py (--labels_path), and its labels CSV (--labels_csv), which
@@ -30,6 +30,20 @@ Usage (TransMIL — self-attention pooling, no coords/adjacency needed):
         --n_layers 2 --n_heads 4 --dropout 0.1 --batch_size 4
     # TransMIL attends over every instance and takes no padding mask, so keep
     # --batch_size small (or use --max_patches) on large bags.
+
+Usage (MADELEINE fine-tuned on survival — pretrained slide encoder + Cox head,
+on CONCH v1 features at 10x / 256 px; see madeleine_surv.py):
+    python python_scripts/MIL/MIL.py --model_type madeleine \\
+        --madeleine_dir models/madeleine \\
+        --features_path <job_dir>/10x_256px_0px_overlap/features_conch_v1 \\
+        --labels_path   WSI/IgA/trident/labels \\
+        --labels_csv    label_csvs/labels.csv \\
+        --stains PAS --lr 1e-3 --encoder_lr_mult 0.1 --freeze_encoder_epochs 5 \\
+        --weight_decay 1e-4 --dropout 0.25
+    # The first --freeze_encoder_epochs epochs train the Cox head alone (a linear
+    # probe on the pretrained embedding); then the encoder is unfrozen and
+    # trained too, at --lr x --encoder_lr_mult so the pretrained weights move
+    # slowly. --freeze_encoder_epochs >= --epochs keeps it frozen throughout.
 
 Resuming: every epoch writes <checkpoint_name>_last.pth (weights + optimizer +
 epoch + best val C-index). To continue an interrupted or finished run, repeat the
@@ -93,6 +107,7 @@ from mil_utils import (
     LossLogger,
 )
 from late_fusion import LateFusionSurv
+from madeleine_surv import build_madeleine_surv
 
 _evaluate_dir = os.path.abspath(os.path.join(_script_dir, "..", "evaluate_MIL"))
 if _evaluate_dir not in sys.path:
@@ -155,6 +170,13 @@ _ARCH_ARGS = (
 )
 
 
+def set_encoder_trainable(model, trainable: bool) -> None:
+    """Freeze / unfreeze the pretrained MADELEINE encoder (the Cox head always
+    trains). Frozen parameters get no gradient, so AdamW skips them entirely."""
+    for p in model.encoder_parameters():
+        p.requires_grad_(trainable)
+
+
 # ---------------------------------------------------------------------------
 # Survival loss
 # ---------------------------------------------------------------------------
@@ -173,7 +195,7 @@ def cox_ph_loss(
 # Model forward helpers
 # ---------------------------------------------------------------------------
 def _forward(model, batch, model_type: str) -> torch.Tensor:
-    if model_type == "abmil":
+    if model_type in ("abmil", "madeleine"):
         return model(batch["X"], batch["mask"])
     # transmil pools with self-attention over all instances and takes no mask.
     if model_type == "transmil":
@@ -252,12 +274,13 @@ def val_epoch(model, loader, device, risk_fn, bag_names, table):
 # ---------------------------------------------------------------------------
 def main():
     parser = argparse.ArgumentParser(
-        description="Train ABMIL / TransMIL / DeepGraphSurv / PatchGCN for WSI prognosis."
+        description="Train ABMIL / TransMIL / DeepGraphSurv / PatchGCN / MADELEINE "
+        "for WSI prognosis."
     )
     parser.add_argument(
         "--model_type",
         default="abmil",
-        choices=["abmil", "transmil", "deepgraphsurv", "patchgcn"],
+        choices=["abmil", "transmil", "deepgraphsurv", "patchgcn", "madeleine"],
         help="Model architecture (default: abmil).",
     )
 
@@ -380,6 +403,27 @@ def main():
         help="AdamW weight decay, a regulariser against overfitting (0 = plain Adam). "
              "Typical values 1e-4 to 1e-2.",
     )
+    # MADELEINE-specific
+    parser.add_argument(
+        "--madeleine_dir",
+        default="models/madeleine",
+        help="Local copy of the Hugging Face repo MahmoodLab/madeleine "
+             "(model_config.json + model.pt) (madeleine).",
+    )
+    parser.add_argument(
+        "--freeze_encoder_epochs",
+        type=int,
+        default=5,
+        help="Epochs training only the Cox head before the pretrained encoder is "
+             "unfrozen (madeleine). >= --epochs keeps it frozen throughout.",
+    )
+    parser.add_argument(
+        "--encoder_lr_mult",
+        type=float,
+        default=0.1,
+        help="Learning rate of the pretrained encoder, as a multiple of --lr "
+             "(madeleine).",
+    )
     parser.add_argument("--att_dim", type=int, default=128, help="Attention dimension.")
     parser.add_argument(
         "--hidden_dim",
@@ -415,7 +459,8 @@ def main():
         "--dropout",
         type=float,
         default=0.0,
-        help="Dropout rate (transmil / deepgraphsurv / patchgcn).",
+        help="Dropout rate (transmil / deepgraphsurv / patchgcn; madeleine: before "
+             "the Cox head).",
     )
     parser.add_argument(
         "--dist_thr",
@@ -511,6 +556,9 @@ def main():
             f"({args.n_heads}) for transmil."
         )
 
+    if args.model_type == "madeleine" and args.use_diagnosis:
+        parser.error("--use_diagnosis is not supported with --model_type madeleine.")
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
@@ -586,6 +634,18 @@ def main():
     # --- Model ---------------------------------------------------------------
     if args.model_type == "abmil":
         model = abmil_module.ABMIL(att_dim=args.att_dim)
+    elif args.model_type == "madeleine":
+        model = build_madeleine_surv(args.madeleine_dir, dropout=args.dropout)
+        feat_dim = int(train_dataset[0]["X"].shape[-1])
+        if feat_dim != model.in_dim:
+            parser.error(
+                f"The features are {feat_dim}-d but MADELEINE expects {model.in_dim}-d "
+                f"CONCH v1 features: point --features_path at features_conch_v1."
+            )
+        print(
+            f"MADELEINE encoder from {args.madeleine_dir}: {model.n_heads} attention "
+            f"heads, {model.embedding_dim}-d embedding"
+        )
     else:
         feat_dim = int(train_dataset[0]["X"].shape[-1])
         if args.model_type == "transmil":
@@ -648,9 +708,17 @@ def main():
     # AdamW: weight decay applied directly to the weights, not added to the
     # gradient as Adam's L2 term is (which Adam's per-weight scaling then
     # mostly cancels). With --weight_decay 0 it is identical to Adam.
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=args.lr, weight_decay=args.weight_decay
-    )
+    if args.model_type == "madeleine":
+        # Two learning rates: the new Cox head at --lr, the pretrained encoder
+        # lower, so fine-tuning adjusts its weights instead of overwriting them.
+        params = [
+            {"params": list(model.head_parameters()), "lr": args.lr},
+            {"params": list(model.encoder_parameters()),
+             "lr": args.lr * args.encoder_lr_mult},
+        ]
+    else:
+        params = model.parameters()
+    optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
 
     os.makedirs(args.checkpoint_dir, exist_ok=True)
     checkpoint_name = args.checkpoint_name or f"{args.model_type}_model.pth"
@@ -689,6 +757,15 @@ def main():
     for epoch in range(start_epoch, args.epochs + 1):
         if mem_logger is not None:
             mem_logger.set_phase(f"epoch{epoch}")
+        if args.model_type == "madeleine":
+            trainable = epoch > args.freeze_encoder_epochs
+            set_encoder_trainable(model, trainable)
+            if epoch == start_epoch or epoch == args.freeze_encoder_epochs + 1:
+                print("  MADELEINE encoder " + (
+                    "unfrozen: fine-tuning end to end" if trainable
+                    else f"frozen until epoch {args.freeze_encoder_epochs}: "
+                         f"training the Cox head only"
+                ))
         train_loss = train_epoch(
             model,
             train_loader,
