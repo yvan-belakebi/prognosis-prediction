@@ -179,7 +179,7 @@ def main():
                    help="How a biopsy's slide embeddings become one feature vector.")
     p.add_argument("--lambdas", nargs="+", type=float,
                    default=[1e-3, 3e-3, 1e-2, 3e-2, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0,
-                            300.0, 1000.0],
+                            300.0, 1000.0, 3000.0, 1e4],
                    help="Ridge strengths tried in cross-validation.")
     p.add_argument("--folds", type=int, default=5)
     p.add_argument("--seed", type=int, default=0)
